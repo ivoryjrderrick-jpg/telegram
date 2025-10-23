@@ -1,0 +1,155 @@
+import express from 'express';
+import fetch from 'node-fetch';
+import { Telegraf, Markup } from 'telegraf';
+import QRCode from 'qrcode';
+import { Connection, PublicKey, Keypair, clusterApiUrl } from '@solana/web3.js';
+import { encodeURL, findReference, validateTransfer } from '@solana/pay';
+
+const {
+  BOT_TOKEN, FEE_WALLET, RPC_URL, FEE_SOL = '0.05',
+  VERCEL_TOKEN, VERCEL_TEAM_ID, TEMPLATE_GITHUB_URL
+} = process.env;
+
+if (!BOT_TOKEN || !FEE_WALLET || !VERCEL_TOKEN || !TEMPLATE_GITHUB_URL) {
+  throw new Error('Missing env vars. See README.');
+}
+
+const app = express();
+app.use(express.json());
+const bot = new Telegraf(BOT_TOKEN);
+
+// Simple in-memory order store (swap for Redis/DB in prod)
+const orders = new Map(); // key: reference => { chatId, amount, paid, siteName, url }
+
+const connection = new Connection(RPC_URL || clusterApiUrl('mainnet-beta'), 'confirmed');
+const feeRecipient = new PublicKey(FEE_WALLET);
+
+// Helpers
+function newReference() { return Keypair.generate().publicKey; }
+
+async function makeSolanaPayQR(amount, reference) {
+  const url = encodeURL({
+    recipient: feeRecipient,
+    amount: Number(amount),
+    reference,
+    label: 'Meme Site Fee',
+    message: 'Thanks for supporting!'
+  });
+  const dataUrl = await QRCode.toDataURL(url.toString());
+  return { url: url.toString(), dataUrl };
+}
+
+async function waitForPayment(reference, amount, timeoutMs = 180000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const found = await findReference(connection, reference, { finality: 'confirmed' });
+      await validateTransfer(
+        connection,
+        found.signature,
+        { recipient: feeRecipient, amount: Number(amount), reference },
+        { commitment: 'confirmed' }
+      );
+      return found.signature;
+    } catch (err) {
+      await new Promise(r => setTimeout(r, 2500));
+    }
+  }
+  throw new Error('Payment timeout');
+}
+
+// Vercel: create project, env, deploy
+async function vercelCreateProject({ name, repoUrl }) {
+  const res = await fetch('https://api.vercel.com/v11/projects', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${VERCEL_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      name,
+      gitRepository: { repo: repoUrl, type: 'github' },
+      ...(VERCEL_TEAM_ID ? { teamId: VERCEL_TEAM_ID } : {})
+    })
+  });
+  if (!res.ok) throw new Error('Vercel create project failed');
+  return res.json();
+}
+
+async function vercelCreateDeployment(projectId, files = []) {
+  const res = await fetch(`https://api.vercel.com/v13/deployments`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${VERCEL_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      name: `site-${projectId}`,
+      project: projectId,
+      files, // optional overrides; can omit to deploy default branch
+      ...(VERCEL_TEAM_ID ? { teamId: VERCEL_TEAM_ID } : {})
+    })
+  });
+  if (!res.ok) throw new Error('Vercel deployment failed');
+  return res.json();
+}
+
+// Bot flow
+bot.start(ctx => {
+  ctx.reply(
+    `Welcome! Pay a small SOL fee, then I’ll deploy your meme site template and DM your live link.\n\nUse /newsite to begin.`
+  );
+});
+
+bot.command('newsite', async ctx => {
+  const reference = newReference();
+  const amount = FEE_SOL;
+  orders.set(reference.toBase58(), { chatId: ctx.chat.id, amount, paid: false });
+
+  const { dataUrl, url } = await makeSolanaPayQR(amount, reference);
+  await ctx.replyWithPhoto({ source: Buffer.from(dataUrl.split(',')[1], 'base64') },
+    { caption: `Scan to pay ${amount} SOL\nReference: ${reference.toBase58().slice(0,8)}…`,
+      ...Markup.inlineKeyboard([[Markup.button.url('Open in wallet', url)]]) });
+
+  // fire-and-forget wait (you could also expose /confirm and poll from client)
+  waitForPayment(reference, amount).then(async (sig) => {
+    const key = reference.toBase58();
+    const order = orders.get(key);
+    if (!order) return;
+    order.paid = true;
+    order.sig = sig;
+    orders.set(key, order);
+    await ctx.reply(`✅ Payment confirmed: ${sig}\nGreat! Send me a site name (one word), e.g. "bonkbubbly"`);
+  }).catch(() => {
+    ctx.reply('Payment window expired. Use /newsite to try again.');
+  });
+});
+
+bot.on('text', async ctx => {
+  // If latest unpaid/paid order exists and unpaid -> ignore text.
+  // If paid and no siteName yet -> treat this text as siteName and deploy.
+  const entry = [...orders.values()].reverse().find(o => o.chatId === ctx.chat.id && o.paid && !o.siteName);
+  if (!entry) return;
+  const siteName = ctx.message.text.trim().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24) || 'memesite';
+  entry.siteName = siteName;
+
+  try {
+    await ctx.reply('🚀 Creating your project on Vercel…');
+    const project = await vercelCreateProject({ name: siteName, repoUrl: TEMPLATE_GITHUB_URL });
+    const dep = await vercelCreateDeployment(project.id);
+    const url = dep?.url ? `https://${dep.url}` : `https://vercel.com/${project.name}`;
+    entry.url = url;
+    await ctx.reply(`Your site is deploying: ${url}\n(If it 404s, wait a moment and refresh.)`);
+  } catch (e) {
+    await ctx.reply('Deployment failed. I will refund nothing automatically (non-custodial), but ping support.');
+  }
+});
+
+app.use(bot.webhookCallback('/tg'));
+app.get('/', (_, res) => res.send('OK'));
+const port = process.env.PORT || 3000;
+app.listen(port, async () => {
+  // For dev polling, replace webhook with bot.launch()
+  // await bot.launch();
+  console.log('HTTP on :' + port);
+});
